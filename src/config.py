@@ -5,7 +5,7 @@ config.py - Jira 마이그레이션 설정 모듈
   OLD_BASE              구 Jira URL          (예: https://jira.11stcorp.com)
   NEW_BASE              신 Jira URL          (예: https://jira.skplanet.com)
   OLD_PROJECT           구 프로젝트 키        (예: GIFTICON)
-  NEW_PROJECT           신 프로젝트 키        (예: GIFTICON11)
+  NEW_PROJECT           신 프로젝트 키        (예: GIFTICON)
   O_USER / O_PASS       구 Jira 계정
   N_USER / N_PASS       신 Jira 계정
   EXPORT_DIR            로컬 저장 경로        (기본: ./jira_export)
@@ -25,7 +25,7 @@ from typing import Optional
 OLD_BASE        = os.getenv("OLD_BASE",    "https://jira.11stcorp.com")
 NEW_BASE        = os.getenv("NEW_BASE",    "https://jira.skplanet.com")
 OLD_PROJECT     = os.getenv("OLD_PROJECT", "GIFTICON")
-NEW_PROJECT     = os.getenv("NEW_PROJECT", "GIFTICON11")
+NEW_PROJECT     = os.getenv("NEW_PROJECT", "GIFTICON")
 
 OLD_USER = os.getenv("O_USER")
 OLD_PASS = os.getenv("O_PASS")

@@ -23,7 +23,7 @@ env/
 .env.*
 
 # JetBrains IDE
-.idea/
+.idea
 *.iml
 
 # VS Code
@@ -43,6 +43,8 @@ migrate.log
 # Project-specific: exported jira data and attachments
 jira_export/
 
+# Archive files
+*.zip
+
 # Misc
 Thumbs.db
-

@@ -221,14 +221,19 @@ def _run(
             attempt = 0
             while True:
                 if not new_user or not new_pass:
-                    if not sys.stdin.isatty():
-                        logger.error("신 Jira 로그인 정보(N_USER/N_PASS)가 설정되어 있지 않습니다. 비대화형 환경에서는 환경변수로 설정해 주세요.")
-                        sys.exit(1)
                     print("신 Jira 로그인 정보가 설정되어 있지 않습니다. 인증 정보를 입력하세요 (아무것도 입력하면 익명으로 진행할 수 있습니다).")
-                    u = _input("신 Jira 사용자명", default=new_user)
-                    p = getpass.getpass("신 Jira 비밀번호: ") if u else ""
+                    try:
+                        u = _input("신 Jira 사용자명", default=new_user)
+                        p = getpass.getpass("신 Jira 비밀번호: ") if u else ""
+                    except (EOFError, KeyboardInterrupt):
+                        logger.error("신 Jira 로그인 정보(N_USER/N_PASS)가 설정되어 있지 않고 입력도 받을 수 없습니다. 환경변수로 설정해 주세요.")
+                        sys.exit(1)
                     if u and not p:
-                        p = getpass.getpass("신 Jira 비밀번호(재입력): ")
+                        try:
+                            p = getpass.getpass("신 Jira 비밀번호(재입력): ")
+                        except (EOFError, KeyboardInterrupt):
+                            logger.error("신 Jira 비밀번호 입력이 중단되었습니다. N_PASS 환경변수로 설정 후 다시 실행해 주세요.")
+                            sys.exit(1)
                     if not u and not p:
                         if _yn("인증 없이 익명으로 진행하시겠습니까? (이 경우 접근 권한 문제로 실패할 수 있습니다)", default=False):
                             new_user, new_pass = None, None
@@ -247,7 +252,7 @@ def _run(
                 except Exception as e:
                     attempt += 1
                     logger.error(f"신 Jira 로그인 실패: {e}")
-                    if attempt >= 3 or not sys.stdin.isatty():
+                    if attempt >= 3:
                         sys.exit(1)
                     print("로그인에 실패했습니다. 인증 정보를 다시 입력하세요.")
             import_all(

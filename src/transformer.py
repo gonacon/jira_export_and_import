@@ -62,8 +62,7 @@ class UserMapper:
                     mapper.add(uname, account_id)
                     logger.debug(f"사용자 매핑: {uname} → {account_id}")
                 else:
-                    logger.warning(f"신 Jira에서 사용자 미발견: {uname} (원본 유지)")
-                    mapper.add(uname, uname)
+                    logger.warning(f"신 Jira에서 사용자 미발견: {uname} (assignee/reporter 제외됨)")
             except Exception as e:
                 logger.debug(f"사용자 조회 실패 [{uname}]: {e}")
         return mapper
@@ -427,15 +426,21 @@ def build_import_payload(
     if assignee:
         old_name = assignee.get("name") or assignee.get("accountId", "")
         new_id = user_mapper.get(old_name)
-        if new_id:
+        # 매핑값이 원본과 다를 때만 설정 (신 Jira에 없는 사용자는 제외)
+        if new_id and new_id != old_name:
             fields_out["assignee"] = {"accountId": new_id} if _looks_like_account_id(new_id) else {"name": new_id}
+        elif new_id == old_name:
+            logger.debug(f"assignee 매핑 없음 (신 Jira 미존재, 제외): {old_name}")
 
     reporter = fields_in.get("reporter")
     if reporter:
         old_name = reporter.get("name") or reporter.get("accountId", "")
         new_id = user_mapper.get(old_name)
-        if new_id:
+        # 매핑값이 원본과 다를 때만 설정 (신 Jira에 없는 사용자는 제외)
+        if new_id and new_id != old_name:
             fields_out["reporter"] = {"accountId": new_id} if _looks_like_account_id(new_id) else {"name": new_id}
+        elif new_id == old_name:
+            logger.debug(f"reporter 매핑 없음 (신 Jira 미존재, 제외): {old_name}")
 
     # ── 레이블 ────────────────────────────────────────────────────────────────
     labels = fields_in.get("labels")

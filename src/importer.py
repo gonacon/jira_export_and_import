@@ -29,15 +29,30 @@ from .config import (
 )
 from .io_utils import (
     load_resume_state, save_resume_state, append_failed,
-    upload_attachments_for_issue, issue_folder, issues_dir,
+    upload_attachments_for_issue, issues_dir,
 )
 from .transformer import (
     UserMapper, FieldMapper,
     build_import_payload,
-    wiki_to_adf, replace_issue_key_refs, replace_issue_key_refs_in_adf,
+    replace_issue_key_refs, replace_issue_key_refs_in_adf,
 )
 
 logger = logging.getLogger("jira_migrate")
+
+
+class JiraRequestError(RuntimeError):
+    """Jira API 요청 실패 정보를 상태코드와 본문으로 함께 전달한다."""
+
+    def __init__(self, method: str, url: str, status_code: int, response_text: str):
+        self.method = method
+        self.url = url
+        self.status_code = status_code
+        self.response_text = response_text
+        preview = (response_text or "")[:500]
+        super().__init__(f"{method} {url} 실패 ({status_code}): {preview}")
+
+
+_issue_type_cache: Dict[str, List[str]] = {}
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -45,9 +60,19 @@ logger = logging.getLogger("jira_migrate")
 # ─────────────────────────────────────────────────────────────────────────────
 
 def _retry(fn, retries: int = MAX_RETRIES, delay: int = RETRY_DELAY):
+    retryable_statuses = {408, 409, 429, 500, 502, 503, 504}
     for attempt in range(1, retries + 1):
         try:
             return fn()
+        except JiraRequestError as e:
+            if e.status_code not in retryable_statuses:
+                raise
+            if attempt < retries:
+                wait = delay * attempt
+                logger.warning(f"재시도 ({attempt}/{retries}) — {wait}초 후: {e}")
+                time.sleep(wait)
+            else:
+                raise
         except Exception as e:
             if attempt < retries:
                 wait = delay * attempt
@@ -55,6 +80,149 @@ def _retry(fn, retries: int = MAX_RETRIES, delay: int = RETRY_DELAY):
                 time.sleep(wait)
             else:
                 raise
+
+
+def _extract_unsettable_fields(response_text: str) -> List[str]:
+    """400 응답에서 설정 불가 필드 키를 추출한다.
+    - 'cannot be set' : 화면/권한 미지원 필드
+    - 'does not exist': 사용자/옵션 미존재 (assignee, reporter 등)
+    """
+    try:
+        data = json.loads(response_text or "{}")
+    except Exception:
+        return []
+
+    errors = data.get("errors") or {}
+    blocked: List[str] = []
+    for key, msg in errors.items():
+        if not isinstance(key, str):
+            continue
+        if not isinstance(msg, str):
+            continue
+        if "cannot be set" in msg or "does not exist" in msg:
+            blocked.append(key)
+    return blocked
+
+
+def _drop_fields_from_payload(payload: dict, field_ids: List[str]) -> dict:
+    protected_fields = {"project", "summary", "issuetype"}
+    fields = dict((payload or {}).get("fields") or {})
+    for fid in field_ids:
+        if fid in protected_fields:
+            continue
+        fields.pop(fid, None)
+    return {"fields": fields}
+
+
+def _uses_string_description_only(response_text: str) -> bool:
+    """description 필드가 문자열이어야 한다는 400 응답인지 판별한다."""
+    try:
+        data = json.loads(response_text or "{}")
+    except Exception:
+        return False
+    errors = data.get("errors") or {}
+    msg = errors.get("description")
+    return isinstance(msg, str) and "Operation value must be a string" in msg
+
+
+def _uses_invalid_issuetype(response_text: str) -> bool:
+    """issuetype이 대상 프로젝트에서 허용되지 않는다는 400 응답인지 판별한다."""
+    try:
+        data = json.loads(response_text or "{}")
+    except Exception:
+        return False
+    errors = data.get("errors") or {}
+    msg = errors.get("issuetype")
+    return isinstance(msg, str) and "issue type selected is invalid" in msg.lower()
+
+
+def _get_allowed_issue_types(project_key: str) -> List[str]:
+    """대상 프로젝트에서 생성 가능한 이슈 타입 목록을 조회한다.
+
+    Jira 9.x 이상은 /rest/api/2/issue/createmeta 가 deprecated(404)됨.
+    아래 순서로 시도한다:
+      1) /rest/api/2/issue/createmeta  (8.x 호환)
+      2) /rest/api/2/project/{key}/statuses  (9.x: issuetypes 포함)
+      3) /rest/api/2/issuetype  (전체 이슈타입 목록 fallback)
+    """
+    if project_key in _issue_type_cache:
+        return _issue_type_cache[project_key]
+
+    names: List[str] = []
+
+    # ── 시도 1: createmeta (Jira 8.x) ─────────────────────────────────────
+    try:
+        r = new_session.get(
+            f"{NEW_BASE}/rest/api/2/issue/createmeta",
+            params={"projectKeys": project_key, "expand": "projects.issuetypes"},
+            timeout=30,
+        )
+        if r.status_code == 200:
+            projects = (r.json() or {}).get("projects") or []
+            if projects:
+                names = [it.get("name") for it in (projects[0].get("issuetypes") or []) if it.get("name")]
+    except Exception:
+        pass
+
+    # ── 시도 2: project statuses API (Jira 9.x 이상, issuetypes 포함) ──────
+    if not names:
+        try:
+            r = new_session.get(
+                f"{NEW_BASE}/rest/api/2/project/{project_key}/statuses",
+                timeout=30,
+            )
+            if r.status_code == 200:
+                for item in (r.json() or []):
+                    name = item.get("name")
+                    if name:
+                        names.append(name)
+        except Exception:
+            pass
+
+    # ── 시도 3: 전체 이슈타입 목록 (최후 fallback) ──────────────────────────
+    if not names:
+        try:
+            r = new_session.get(f"{NEW_BASE}/rest/api/2/issuetype", timeout=30)
+            if r.status_code == 200:
+                names = [it.get("name") for it in (r.json() or []) if it.get("name") and not it.get("subtask")]
+        except Exception:
+            pass
+
+    if not names:
+        logger.warning(f"허용 이슈 타입을 조회할 수 없습니다 [{project_key}]. Task로 폴백합니다.")
+
+    _issue_type_cache[project_key] = names
+    return names
+
+
+def _choose_fallback_issuetype(original_name: str, allowed_names: List[str]) -> Optional[str]:
+    """허용 타입 중 원본과 가장 가까운 폴백 타입을 고른다."""
+    if not allowed_names:
+        return None
+    if original_name in allowed_names:
+        return original_name
+
+    normalized = {name.lower(): name for name in allowed_names}
+    preferred_map = {
+        "improvement": ["Task", "Story", "Bug"],
+        "bug": ["Bug", "Task", "Story"],
+        "story": ["Story", "Task", "Bug"],
+        "epic": ["Epic", "Task", "Story"],
+        "sub-task": ["Sub-task", "Task"],
+        "subtask": ["Sub-task", "Task"],
+    }
+    candidates = preferred_map.get((original_name or "").lower(), ["Task", "Story", "Bug"])
+    for candidate in candidates:
+        resolved = normalized.get(candidate.lower())
+        if resolved:
+            return resolved
+    return allowed_names[0]
+
+
+def _replace_issuetype_in_payload(payload: dict, issuetype_name: str) -> dict:
+    fields = dict((payload or {}).get("fields") or {})
+    fields["issuetype"] = {"name": issuetype_name}
+    return {"fields": fields}
 
 
 def _load_json(path: str) -> Any:
@@ -79,7 +247,7 @@ def _jira_post(url: str, payload: dict) -> dict:
     try:
         r.raise_for_status()
     except Exception:
-        raise RuntimeError(f"POST {url} 실패 ({r.status_code}): {r.text[:500]}")
+        raise JiraRequestError("POST", url, r.status_code, r.text)
     return r.json()
 
 
@@ -88,8 +256,31 @@ def _jira_put(url: str, payload: dict) -> dict:
     try:
         r.raise_for_status()
     except Exception:
-        raise RuntimeError(f"PUT {url} 실패 ({r.status_code}): {r.text[:500]}")
+        raise JiraRequestError("PUT", url, r.status_code, r.text)
     return r.json() if r.text else {}
+
+
+def _create_issue_with_issuetype_fallback(
+    payload: dict,
+    old_key: str,
+    new_project_key: str,
+) -> str:
+    """issuetype invalid 시 대상 프로젝트 허용 타입으로 폴백해 생성한다."""
+    original_issuetype = (((payload or {}).get("fields") or {}).get("issuetype") or {}).get("name", "Task")
+    allowed_issue_types = _get_allowed_issue_types(new_project_key)
+    fallback_issuetype = _choose_fallback_issuetype(original_issuetype, allowed_issue_types)
+
+    # 조회 실패 또는 동일 타입일 경우 Task 강제 적용
+    if not fallback_issuetype or fallback_issuetype == original_issuetype:
+        fallback_issuetype = "Task"
+        logger.warning(
+            f"issuetype 조회 실패 또는 폴백 없음 [{old_key}]: {original_issuetype} → Task(강제)"
+        )
+    else:
+        logger.warning(
+            f"issuetype 폴백 후 재시도 [{old_key}]: {original_issuetype} → {fallback_issuetype}"
+        )
+    return create_issue(_replace_issuetype_in_payload(payload, fallback_issuetype))
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -108,17 +299,18 @@ def pass1_create_issue(
     user_mapper: UserMapper,
     field_mapper: FieldMapper,
     key_map: dict,
+    new_project_key: str,
     force_update: bool = False,
-)-> Tuple[str, Optional[str], Optional[str]]:
+)-> Tuple[str, Optional[str], Optional[str], bool]:
     """
     Returns:
-        (old_key, new_key (Optional[str]), error (Optional[str]))
+        (old_key, new_key (Optional[str]), error (Optional[str]), created_now)
     """
     meta_path  = os.path.join(folder, "meta.json")
     issue_path = os.path.join(folder, "issue.json")
 
     if not os.path.exists(meta_path) or not os.path.exists(issue_path):
-        return "UNKNOWN", None, "meta.json 또는 issue.json 없음"
+        return "UNKNOWN", None, "meta.json 또는 issue.json 없음", False
 
     meta  = _load_json(meta_path)
     issue = _load_json(issue_path)
@@ -128,26 +320,82 @@ def pass1_create_issue(
     if not force_update and old_key in resume_state.get("imported", []):
         new_key = resume_state.get("key_map", {}).get(old_key)
         logger.debug(f"이미 import 완료 (skip): {old_key} → {new_key}")
-        return old_key, new_key, None
+        return old_key, new_key, None, False
 
     # 이슈 페이로드 빌드
     try:
         payload = build_import_payload(
             issue=issue,
-            new_project_key=NEW_PROJECT,
+            new_project_key=new_project_key,
             user_mapper=user_mapper,
             field_mapper=field_mapper,
             key_map=key_map,
             use_adf=True,
         )
     except Exception as e:
-        return old_key, None, f"payload 빌드 실패: {e}"
+        return old_key, None, f"payload 빌드 실패: {e}", False
 
     # 이슈 생성
     try:
         new_key = _retry(lambda: create_issue(payload))
+    except JiraRequestError as e:
+        if e.status_code == 400:
+            blocked_fields = _extract_unsettable_fields(e.response_text)
+            if blocked_fields:
+                logger.warning(
+                    f"생성 화면 미지원 필드 제거 후 재시도 [{old_key}]: {', '.join(sorted(blocked_fields))}"
+                )
+                sanitized_payload = _drop_fields_from_payload(payload, blocked_fields)
+                try:
+                    new_key = create_issue(sanitized_payload)
+                except JiraRequestError as e2:
+                    if e2.status_code == 400 and _uses_string_description_only(e2.response_text):
+                        logger.warning(f"description 문자열 폴백 후 재시도 [{old_key}]")
+                        try:
+                            string_payload = build_import_payload(
+                                issue=issue,
+                                new_project_key=new_project_key,
+                                user_mapper=user_mapper,
+                                field_mapper=field_mapper,
+                                key_map=key_map,
+                                use_adf=False,
+                            )
+                            string_payload = _drop_fields_from_payload(string_payload, blocked_fields)
+                            try:
+                                new_key = create_issue(string_payload)
+                            except JiraRequestError as e3:
+                                if e3.status_code == 400 and _uses_invalid_issuetype(e3.response_text):
+                                    new_key = _create_issue_with_issuetype_fallback(
+                                        string_payload, old_key, new_project_key
+                                    )
+                                else:
+                                    raise
+                        except Exception as e3:
+                            logger.error(f"Pass1 최종 실패 [{old_key}]: {e3}")
+                            return old_key, None, f"이슈 생성 실패: {e3}", False
+                    elif e2.status_code == 400 and _uses_invalid_issuetype(e2.response_text):
+                        try:
+                            new_key = _create_issue_with_issuetype_fallback(
+                                sanitized_payload, old_key, new_project_key
+                            )
+                        except Exception as e3:
+                            logger.error(f"Pass1 최종 실패 [{old_key}]: {e3}")
+                            return old_key, None, f"이슈 생성 실패: {e3}", False
+                    else:
+                        logger.error(f"Pass1 최종 실패 [{old_key}]: {e2}")
+                        return old_key, None, f"이슈 생성 실패: {e2}", False
+                except Exception as e2:
+                    logger.error(f"Pass1 최종 실패 [{old_key}]: {e2}")
+                    return old_key, None, f"이슈 생성 실패: {e2}", False
+            else:
+                logger.error(f"Pass1 최종 실패 [{old_key}]: {e}")
+                return old_key, None, f"이슈 생성 실패: {e}", False
+        else:
+            logger.error(f"Pass1 최종 실패 [{old_key}]: {e}")
+            return old_key, None, f"이슈 생성 실패: {e}", False
     except Exception as e:
-        return old_key, None, f"이슈 생성 실패: {e}"
+        logger.error(f"Pass1 최종 실패 [{old_key}]: {e}")
+        return old_key, None, f"이슈 생성 실패: {e}", False
 
     # 첨부파일 업로드
     try:
@@ -156,35 +404,56 @@ def pass1_create_issue(
         logger.error(f"첨부파일 업로드 실패 [{old_key}]: {e}")
 
     logger.info(f"Pass1 생성: {old_key} → {new_key}")
-    return old_key, new_key, None
+    return old_key, new_key, None, True
 
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Pass 2: 댓글 / 링크 / Epic 관계
 # ─────────────────────────────────────────────────────────────────────────────
 
-def add_comments(new_key: str, comments: List[Dict], key_map: Dict[str, str], user_mapper: UserMapper) -> None:
-    """댓글을 신 이슈에 추가."""
+def _adf_to_plain_text(node: Any) -> str:
+    """ADF 구조를 Jira v2 comment용 문자열로 평탄화한다."""
+    if node is None:
+        return ""
+    if isinstance(node, str):
+        return node
+    if isinstance(node, list):
+        return "".join(_adf_to_plain_text(item) for item in node)
+    if isinstance(node, dict):
+        if node.get("type") == "text":
+            return str(node.get("text") or "")
+        if "content" in node:
+            return _adf_to_plain_text(node.get("content"))
+    return ""
+
+
+def add_comments(new_key: str, comments: List[Dict], key_map: Dict[str, str], user_mapper: UserMapper) -> int:
+    """댓글을 신 이슈에 추가. 실패 건수를 반환."""
     url = f"{NEW_BASE}/rest/api/2/issue/{new_key}/comment"
-    for c in comments:
-        body_raw  = c.get("body", "")
-        body_adf  = wiki_to_adf(body_raw) if isinstance(body_raw, str) else body_raw
-        body_adf  = replace_issue_key_refs_in_adf(body_adf, key_map)
+    failed_count = 0
 
-        # 작성자 메타 포함 (Jira가 허용하는 경우)
-        author_raw = c.get("author") or {}
-        old_name   = author_raw.get("name") or author_raw.get("accountId", "")
-        new_id     = user_mapper.get(old_name) if old_name else None
+    for idx, c in enumerate(comments, start=1):
+        body_raw = c.get("body", "")
 
-        payload: dict = {"body": body_adf}
-        if new_id:
-            payload["visibility"] = None   # 공개
+        # Jira v2 comment API는 문자열 본문을 기대한다.
+        if isinstance(body_raw, str):
+            body_text = replace_issue_key_refs(body_raw, key_map) or ""
+        elif isinstance(body_raw, dict):
+            body_adf = replace_issue_key_refs_in_adf(body_raw, key_map)
+            body_text = _adf_to_plain_text(body_adf)
+        else:
+            body_text = str(body_raw or "")
+
+        payload: dict = {"body": body_text}
 
         try:
             _retry(lambda: _jira_post(url, payload))
-            logger.debug(f"댓글 추가: {new_key}")
+            logger.debug(f"댓글 추가: {new_key} #{idx}")
         except Exception as e:
-            logger.error(f"댓글 추가 실패 [{new_key}]: {e}")
+            failed_count += 1
+            logger.error(f"댓글 추가 실패 [{new_key}] #{idx}: {e}")
+
+    return failed_count
 
 
 def add_issue_links(old_key: str, links: List[Dict], key_map: Dict[str, str]) -> None:
@@ -275,14 +544,20 @@ def pass2_set_relations(
     if not new_key:
         return old_key, False, f"key_map에 없음 (Pass1 미완료?)"
 
+    relation_errors: List[str] = []
+
     # ── 댓글 ──────────────────────────────────────────────────────────────
     if os.path.exists(comments_path):
         try:
             comments = _load_json(comments_path)
             if comments:
-                add_comments(new_key, comments, key_map, user_mapper)
+                comment_failures = add_comments(new_key, comments, key_map, user_mapper)
+                if comment_failures:
+                    relation_errors.append(f"댓글 실패 {comment_failures}건")
         except Exception as e:
-            logger.error(f"댓글 처리 실패 [{old_key}]: {e}")
+            msg = f"댓글 처리 실패: {e}"
+            relation_errors.append(msg)
+            logger.error(f"{msg} [{old_key}]")
 
     # ── 이슈 링크 ─────────────────────────────────────────────────────────
     if os.path.exists(links_path):
@@ -310,6 +585,8 @@ def pass2_set_relations(
             set_parent(new_key, new_parent_key)
 
     logger.info(f"Pass2 완료: {old_key} → {new_key}")
+    if relation_errors:
+        return old_key, False, "; ".join(relation_errors)
     return old_key, True, None
 
 
@@ -344,6 +621,26 @@ def import_all(
         return
 
     logger.info(f"Import 대상: {len(folders)}개 이슈 폴더")
+    logger.info(f"Import 프로젝트: {_project} ({NEW_BASE}/projects/{_project})")
+
+    imported_set = set(resume.get("imported", []))
+    pending_count = 0
+    for folder in folders:
+        meta_path = os.path.join(folder, "meta.json")
+        if not os.path.exists(meta_path):
+            continue
+        try:
+            old_key = _load_json(meta_path).get("key")
+        except Exception:
+            continue
+        if not old_key:
+            continue
+        if force_update or old_key not in imported_set:
+            pending_count += 1
+    if force_update:
+        logger.info(f"Pass1 예상 생성 건수(강제 재생성): {pending_count}개")
+    else:
+        logger.info(f"Pass1 예상 생성 건수(이미 import된 이슈 제외): {pending_count}개")
 
     # ── 매핑 객체 초기화 ──────────────────────────────────────────────────
     user_mapper  = UserMapper(USER_MAP_FILE)
@@ -367,6 +664,8 @@ def import_all(
 
     failed_pass1: list[dict] = []
     failed_pass2: list[dict] = []
+    created_pass1 = 0
+    skipped_pass1 = 0
 
     # ══════════════════════════════════════════════════════════════════════
     # PASS 1: 이슈 생성
@@ -379,13 +678,17 @@ def import_all(
         futures = {
             executor.submit(
                 pass1_create_issue,
-                folder, resume, user_mapper, field_mapper, key_map, force_update
+                folder, resume, user_mapper, field_mapper, key_map, _project, force_update
             ): folder
             for folder in folders
         }
         for future in tqdm(as_completed(futures), total=len(futures), desc="Pass1"):
-            old_key, new_key, err = future.result()
+            old_key, new_key, err, created_now = future.result()
             if new_key:
+                if created_now:
+                    created_pass1 += 1
+                else:
+                    skipped_pass1 += 1
                 key_map[old_key] = new_key
                 if old_key not in resume.get("imported", []):
                     resume.setdefault("imported", []).append(old_key)
@@ -395,8 +698,11 @@ def import_all(
                 rec = {"key": old_key, "error": err, "pass": 1}
                 failed_pass1.append(rec)
                 append_failed(rec)
+                logger.error(f"Pass1 실패 [{old_key}]: {err}")
 
-    logger.info(f"Pass 1 완료: {len(key_map)}개 생성, 실패 {len(failed_pass1)}개")
+    logger.info(
+        f"Pass 1 완료: 금회 생성 {created_pass1}개, 기처리 스킵 {skipped_pass1}개, 실패 {len(failed_pass1)}개"
+    )
 
     # ══════════════════════════════════════════════════════════════════════
     # PASS 2: 댓글 / 링크 / Epic 관계
@@ -410,6 +716,7 @@ def import_all(
         futures = {
             executor.submit(pass2_set_relations, folder, key_map, user_mapper): folder
             for folder in folders
+            if _should_run_pass2(folder, key_map)
         }
         for future in tqdm(as_completed(futures), total=len(futures), desc="Pass2"):
             old_key, success, err = future.result()
@@ -425,6 +732,8 @@ def import_all(
     logger.info("")
     logger.info("=" * 60)
     logger.info(f"Import 완료: 전체 {len(folders)}개")
+    logger.info(f"  Pass1 금회 생성: {created_pass1}개")
+    logger.info(f"  Pass1 기처리 스킵: {skipped_pass1}개")
     logger.info(f"  Pass1 실패: {len(failed_pass1)}개")
     logger.info(f"  Pass2 실패: {len(failed_pass2)}개")
     if total_failed == 0:
@@ -460,3 +769,15 @@ def _collect_all_usernames(folders: List[str]) -> List[str]:
         except Exception:
             pass
     return list(names)
+
+
+def _should_run_pass2(folder: str, key_map: Dict[str, str]) -> bool:
+    """Pass1에서 key_map이 만들어진 이슈만 Pass2를 실행한다."""
+    meta_path = os.path.join(folder, "meta.json")
+    if not os.path.exists(meta_path):
+        return False
+    try:
+        old_key = _load_json(meta_path).get("key")
+    except Exception:
+        return False
+    return bool(old_key and key_map.get(old_key))
